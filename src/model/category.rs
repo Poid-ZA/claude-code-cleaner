@@ -13,6 +13,12 @@ pub const PROTECTED: &[&str] = &[
     "credentials.json",
     "statsig",
     ".credentials.json",
+    // Local additions (this host): durable user data that lives nested under
+    // otherwise-cleanable category dirs, so it needs the all-components check
+    // in `is_protected` below to actually be honoured.
+    "memory",
+    "hooks",
+    "plugins",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,8 +57,29 @@ impl Category {
         Category::History,
     ];
 
-    /// Default recommended categories for cleaning (all selected)
-    pub const DEFAULT_SELECTED: &'static [Category] = Self::ALL;
+    /// Default recommended categories for cleaning.
+    ///
+    /// Upstream defaults to `ALL`. Two are deliberately off here:
+    /// - `Plugins` — these are installed tooling, not cache. Deletion is
+    ///   per-file and age-based, so it shreds plugin git checkouts file by file
+    ///   (including inside `.git`) rather than uninstalling them cleanly.
+    /// - `ConfigBackups` — removes `~/.claude.json.backup*` in the same run
+    ///   that rewrites `~/.claude.json`, i.e. deletes the recovery artifact and
+    ///   mutates the original together.
+    pub const DEFAULT_SELECTED: &'static [Category] = &[
+        Category::Projects,
+        Category::DebugLogs,
+        Category::FileHistory,
+        Category::Telemetry,
+        Category::ShellSnapshots,
+        Category::Transcripts,
+        Category::Todos,
+        Category::Plans,
+        Category::UsageData,
+        Category::Tasks,
+        Category::PasteCache,
+        Category::History,
+    ];
 
     /// The directory/file name under ~/.claude/
     pub fn dir_name(&self) -> &'static str {
@@ -180,13 +207,63 @@ impl CategoryInfo {
     }
 }
 
-/// Check if a path component is protected
+/// Check if a path is protected.
+///
+/// Checks EVERY component of the path relative to `claude_dir`, not just the
+/// first. The upstream version only inspected the first component, which left
+/// nested user data unprotected — e.g. `projects/<slug>/memory/*.md` has the
+/// first component `projects`, so a protected name deeper in the path was
+/// ignored and the files were eligible for deletion. For a tool that calls
+/// `remove_file`, matching too broadly is the safe direction to err in.
 pub fn is_protected(path: &Path, claude_dir: &Path) -> bool {
     if let Ok(rel) = path.strip_prefix(claude_dir) {
-        if let Some(first) = rel.components().next() {
-            let name = first.as_os_str().to_string_lossy();
-            return PROTECTED.iter().any(|p| *p == name.as_ref());
-        }
+        return rel.components().any(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            PROTECTED.iter().any(|p| *p == name.as_ref())
+        });
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn claude() -> PathBuf {
+        PathBuf::from("/home/owner/.claude")
+    }
+
+    #[test]
+    fn nested_memory_archive_is_protected() {
+        // Regression: upstream only checked the first path component, so this
+        // file (first component "projects") was eligible for deletion.
+        let p = claude().join("projects/-opt/memory/MEMORY.pre-ecomem-migration.md");
+        assert!(is_protected(&p, &claude()));
+    }
+
+    #[test]
+    fn top_level_protected_still_works() {
+        assert!(is_protected(&claude().join("settings.json"), &claude()));
+        assert!(is_protected(&claude().join("skills/foo/SKILL.md"), &claude()));
+    }
+
+    #[test]
+    fn plugins_tree_is_protected() {
+        let p = claude().join("plugins/marketplaces/ruview/.git/config");
+        assert!(is_protected(&p, &claude()));
+    }
+
+    #[test]
+    fn ordinary_session_data_is_not_protected() {
+        let p = claude().join("projects/-opt/1a2b3c.jsonl");
+        assert!(!is_protected(&p, &claude()));
+        assert!(!is_protected(&claude().join("telemetry/x.log"), &claude()));
+    }
+
+    #[test]
+    fn plugins_and_backups_not_selected_by_default() {
+        assert!(!Category::DEFAULT_SELECTED.contains(&Category::Plugins));
+        assert!(!Category::DEFAULT_SELECTED.contains(&Category::ConfigBackups));
+    }
 }
